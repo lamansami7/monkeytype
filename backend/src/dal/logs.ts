@@ -1,6 +1,7 @@
 import { Collection, ObjectId } from "mongodb";
 import * as db from "../init/db";
 import Logger from "../utils/logger";
+import { getErrorMessage } from "../utils/error";
 
 type DbLog = {
   _id: ObjectId;
@@ -45,7 +46,15 @@ async function insertIntoDb(
     );
   }
 
-  await getLogsCollection().insertOne(dbLog);
+  // never rejects: most callers don't wait for a log write, and an unhandled
+  // rejection exits the server
+  try {
+    await getLogsCollection().insertOne(dbLog);
+  } catch (error) {
+    Logger.error(
+      `Failed to store log ${event}: ${getErrorMessage(error) ?? "unknown error"}`,
+    );
+  }
 }
 
 export async function addLog(
