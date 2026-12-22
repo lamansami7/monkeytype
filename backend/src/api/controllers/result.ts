@@ -1,348 +1,113 @@
-import * as ResultDAL from "../../dal/result";
-import * as PublicDAL from "../../dal/public";
-import {
-  isDevEnvironment,
-  omit,
-  replaceObjectId,
-  replaceObjectIds,
-} from "../../utils/misc";
 import objectHash from "object-hash";
-import Logger from "../../utils/logger";
-import "dotenv/config";
-import { MonkeyResponse } from "../../utils/monkey-response";
-import MonkeyError, { getErrorMessage } from "../../utils/error";
-import { isTestTooShort } from "../../utils/validation";
-import {
-  implemented as anticheatImplemented,
-  validateResult,
-  detectBot,
-} from "../../anticheat/index";
-import type { AnticheatLog } from "@monkeytype/schemas/anticheat";
-import MonkeyStatusCodes from "../../constants/monkey-status-codes";
-import {
-  incrementResult,
-  incrementDailyLeaderboard,
-} from "../../utils/prometheus";
-import GeorgeQueue from "../../queues/george-queue";
-import {
-  getDailyLeaderboard,
-  purgeUserFromDailyLeaderboards,
-} from "../../utils/daily-leaderboards";
-import * as UserDAL from "../../dal/user";
-import * as EventLogsDal from "../../dal/event-logs";
-import type { DBUser } from "../../dal/user";
-import { buildMonkeyMail } from "../../utils/monkey-mail";
-import * as WeeklyXpLeaderboard from "../../services/weekly-xp-leaderboard";
 import { UAParser } from "ua-parser-js";
-import { canFunboxGetPb } from "../../utils/pb";
-import { buildDbResult } from "../../utils/result";
+import type { AnticheatLog } from "@monkeytype/schemas/anticheat";
 import { Configuration } from "@monkeytype/schemas/configuration";
-import { addImportantLog, addLog } from "../../dal/logs";
-import {
-  AddResultRequest,
-  AddResultResponse,
-  GetLastResultResponse,
-  GetResultByIdPath,
-  GetResultByIdResponse,
-  GetResultsQuery,
-  GetResultsResponse,
-  UpdateResultTagsRequest,
-  UpdateResultTagsResponse,
-} from "@monkeytype/contracts/results";
-import {
-  CompletedEvent,
-  PostResultResponse,
-  XpBreakdown,
-} from "@monkeytype/schemas/results";
-import { isSafeNumber, mapRange } from "@monkeytype/util/numbers";
-import {
-  getCurrentDayTimestamp,
-  getStartOfDayTimestamp,
-} from "@monkeytype/util/date-and-time";
-import { MonkeyRequest } from "../types";
-import { getFunbox, checkCompatibility } from "@monkeytype/funbox";
-import { tryCatch } from "@monkeytype/util/trycatch";
-import { getCachedConfiguration } from "../../init/configuration";
-import { getChallenges } from "@monkeytype/challenges";
 import type {
   CompressedEventLog,
   EventLog,
   SavedEventLogSlot,
 } from "@monkeytype/schemas/event-log";
-import {
-  getSavedEventLogSlot,
-  needsBotCheck,
-} from "@monkeytype/event-log/util";
+import { CompletedEvent } from "@monkeytype/schemas/results";
 import { decompressEventLog } from "@monkeytype/event-log/compress";
 import {
   getKeypressDurations,
   getKeypressSpacing,
 } from "@monkeytype/event-log/stats";
-
-try {
-  if (!anticheatImplemented()) throw new Error("undefined");
-  Logger.success("Anticheat module loaded");
-} catch (e) {
-  if (isDevEnvironment()) {
-    Logger.warning(
-      "No anticheat module found. Continuing in dev mode, results will not be validated.",
-    );
-  } else {
-    Logger.error(
-      "No anticheat module found. To continue in dev mode, add MODE=dev to your .env file in the backend directory",
-    );
-    process.exit(1);
-  }
-}
+import {
+  getSavedEventLogSlot,
+  needsBotCheck,
+} from "@monkeytype/event-log/util";
+import { checkCompatibility } from "@monkeytype/funbox";
+import { isSafeNumber } from "@monkeytype/util/numbers";
+import { tryCatch } from "@monkeytype/util/trycatch";
+import {
+  implemented as anticheatImplemented,
+  validateResult,
+  detectBot,
+} from "../anticheat/index";
+import MonkeyStatusCodes from "../constants/monkey-status-codes";
+import { addImportantLog, addLog } from "../dal/logs";
+import * as ResultDAL from "../dal/result";
+import * as UserDAL from "../dal/user";
+import type { DBUser } from "../dal/user";
+import { purgeUserFromDailyLeaderboards } from "../utils/daily-leaderboards";
+import MonkeyError, { getErrorMessage } from "../utils/error";
+import Logger from "../utils/logger";
+import { isDevEnvironment, omit } from "../utils/misc";
+import { buildMonkeyMail } from "../utils/monkey-mail";
+import { canFunboxGetPb } from "../utils/pb";
+import { isTestTooShort } from "../utils/validation";
+import * as WeeklyXpLeaderboard from "./weekly-xp-leaderboard";
 
 const FIRST_RESULT_GRACE_MS = 10 * 60 * 1000;
 
-const autoRoleChallengeNames = new Set(
-  getChallenges()
-    .filter((it) => it.settings?.autoRole)
-    .map((it) => it.name),
-);
+type ResultSubmission = {
+  /** verification sets `timestamp`, and may drop the incomplete tests */
+  completedEvent: CompletedEvent;
+  compressedEventLog: CompressedEventLog | undefined;
+  user: DBUser;
+  config: Configuration;
+  clientVersion: string;
+  userAgent: string | undefined;
+};
 
-export async function getResults(
-  req: MonkeyRequest<GetResultsQuery>,
-): Promise<GetResultsResponse> {
-  const { uid } = req.ctx.decodedToken;
-  const premiumFeaturesEnabled = req.ctx.configuration.users.premium.enabled;
-  const { onOrAfterTimestamp = NaN, offset = 0 } = req.query;
-  const userHasPremium = await UserDAL.checkIfUserIsPremium(uid);
+/** An uploaded event log that qualifies to be the saved one. */
+export type EventLogToSave = {
+  compressed: CompressedEventLog;
+  slot: SavedEventLogSlot;
+};
 
-  const maxLimit =
-    premiumFeaturesEnabled && userHasPremium
-      ? req.ctx.configuration.results.limits.premiumUser
-      : req.ctx.configuration.results.limits.regularUser;
+type VerifiedResult = {
+  /** of the previous result, null when there is none. XP needs it too */
+  lastResultTimestamp: number | null;
+  eventLogToSave: EventLogToSave | undefined;
+};
 
-  let limit =
-    req.query.limit ??
-    Math.min(req.ctx.configuration.results.maxBatchSize, maxLimit);
+type UploadedEventLog = {
+  compressed: CompressedEventLog;
+  eventLog: EventLog;
+  /** set when the log may become the saved event log */
+  slot: SavedEventLogSlot | undefined;
+};
 
-  //check if premium features are disabled and current call exceeds the limit for regular users
-  if (
-    userHasPremium &&
-    !premiumFeaturesEnabled &&
-    limit + offset > req.ctx.configuration.results.limits.regularUser
-  ) {
-    throw new MonkeyError(503, "Premium feature disabled.");
-  }
-
-  if (limit + offset > maxLimit) {
-    if (offset < maxLimit) {
-      //batch is partly in the allowed ranged. Set the limit to the max allowed and return partly results.
-      limit = maxLimit - offset;
-    } else {
-      throw new MonkeyError(422, `Max results limit of ${maxLimit} exceeded.`);
-    }
-  }
-
-  const results = await ResultDAL.getResults(uid, {
-    onOrAfterTimestamp,
-    limit,
-    offset,
-  });
-  void addLog(
-    "user_results_requested",
-    {
-      limit,
-      offset,
-      onOrAfterTimestamp,
-      isPremium: userHasPremium,
-    },
-    uid,
-  );
-
-  return new MonkeyResponse("Results retrieved", replaceObjectIds(results));
-}
-
-export async function getResultById(
-  req: MonkeyRequest<undefined, undefined, GetResultByIdPath>,
-): Promise<GetResultByIdResponse> {
-  const { uid } = req.ctx.decodedToken;
-  const { resultId } = req.params;
-
-  const result = await ResultDAL.getResult(uid, resultId);
-  return new MonkeyResponse("Result retrieved", replaceObjectId(result));
-}
-
-export async function getLastResult(
-  req: MonkeyRequest,
-): Promise<GetLastResultResponse> {
-  const { uid } = req.ctx.decodedToken;
-  const result = await ResultDAL.getLastResult(uid);
-  return new MonkeyResponse("Result retrieved", replaceObjectId(result));
-}
-
-export async function updateTags(
-  req: MonkeyRequest<undefined, UpdateResultTagsRequest>,
-): Promise<UpdateResultTagsResponse> {
-  const { uid } = req.ctx.decodedToken;
-  const { tagIds, resultId } = req.body;
-
-  await ResultDAL.updateTags(uid, resultId, tagIds);
-  const result = await ResultDAL.getResult(uid, resultId);
-
-  result.difficulty ??= "normal";
-  result.language ??= "english";
-  result.funbox ??= [];
-  result.lazyMode ??= false;
-  result.punctuation ??= false;
-  result.numbers ??= false;
-
-  const user = await UserDAL.getPartialUser(uid, "update tags", ["tags"]);
-  const tagPbs = await UserDAL.checkIfTagPb(uid, user, result);
-  return new MonkeyResponse("Result tags updated", {
-    tagPbs,
-  });
-}
-
-export async function addResult(
-  req: MonkeyRequest<undefined, AddResultRequest>,
-): Promise<AddResultResponse> {
-  const { uid } = req.ctx.decodedToken;
-  const config = req.ctx.configuration;
-
-  const user = await UserDAL.getUser(uid, "add result");
-
-  const completedEvent = req.body.result;
-  completedEvent.uid = uid;
+/**
+ * Runs every check that can reject a submitted result, and throws on the first
+ * failure. The order matters: the hash covers the result as the client sent it,
+ * so it is checked before anything changes it, and the duplicate check is last
+ * because it records the hash.
+ */
+export async function verifyResult(
+  submission: ResultSubmission,
+): Promise<VerifiedResult> {
+  const { completedEvent, user, config } = submission;
 
   validateCompletedEvent(completedEvent, user, config);
-
   await logSuspiciousOrHighWpm(completedEvent, user);
 
-  const uploadedEventLog = await decompressEventLogIfUsed(
-    req,
-    completedEvent,
-    user,
-  );
+  const botCheck = needsBotCheckForUser(completedEvent, user);
+  const uploaded = await decompressEventLogIfUsed(submission, botCheck);
   // before checkResultSpacing: it zeroes incompleteTests (not restartCount)
   // when there is no previous result
-  anticheatValidateResult(req, completedEvent, user, uploadedEventLog);
+  anticheatValidateResult(submission, uploaded?.eventLog);
 
-  // lastResultTimestamp is also used in calculateXp later on
   const { data: lastResultTimestamp } = await tryCatch(
-    ResultDAL.getLastResultTimestamp(uid),
+    ResultDAL.getLastResultTimestamp(completedEvent.uid),
   );
   checkResultSpacing(completedEvent, user, lastResultTimestamp);
 
-  await anticheatDetectBot(completedEvent, user, config, uploadedEventLog);
+  // decompressEventLogIfUsed already rejected a bot check without a log
+  if (botCheck && uploaded !== undefined) {
+    await anticheatDetectBot(completedEvent, user, config, uploaded.eventLog);
+  }
   await checkDuplicateResult(completedEvent, user, config);
 
-  let isPb = false;
-  let tagPbs: string[] = [];
-
-  if (!completedEvent.bailedOut) {
-    [isPb, tagPbs] = await Promise.all([
-      UserDAL.checkIfPb(uid, user, completedEvent),
-      UserDAL.checkIfTagPb(uid, user, completedEvent),
-    ]);
-  }
-
-  updateBananasAndDiscordRole(completedEvent, user, isPb);
-  handleChallenge(completedEvent, user);
-
-  const totalDurationTypedSeconds = updateTypingStats(uid, completedEvent);
-
-  const stopOnLetterAndInperfectAcc =
-    completedEvent.stopOnLetter && completedEvent.acc < 100;
-
-  const userEligibleForLeaderboard = await isUserEligibleForLeaderboard(user);
-
-  const eligibleForDailyLeaderboard =
-    canFunboxGetPb(completedEvent) &&
-    !completedEvent.bailedOut &&
-    userEligibleForLeaderboard &&
-    !stopOnLetterAndInperfectAcc;
-
-  const selectedBadgeId = user.inventory?.badges?.find((b) => b.selected)?.id;
-  const isPremium =
-    (await UserDAL.checkIfUserIsPremium(user.uid, user)) || undefined;
-
-  const dailyLeaderboardRank = eligibleForDailyLeaderboard
-    ? await addToDailyLeaderboard(
-        completedEvent,
-        user,
-        config.dailyLeaderboards,
-        selectedBadgeId,
-        isPremium,
-      )
-    : -1;
-
-  const streak = await UserDAL.updateStreak(uid, completedEvent.timestamp);
-  await awardStreakBadgeIfEarned(user, streak, config);
-
-  const xpGained = await calculateXp(
-    completedEvent,
-    config.users.xp,
+  return {
     lastResultTimestamp,
-    user.xp ?? 0,
-    streak,
-  );
-  assertValidXp(xpGained, completedEvent, uid);
-
-  const weeklyXpLeaderboardRank =
-    userEligibleForLeaderboard && xpGained.xp > 0
-      ? await addToWeeklyXpLeaderboard(user, config.leaderboards.weeklyXp, {
-          xpGained: xpGained.xp,
-          timeTypedSeconds: totalDurationTypedSeconds,
-          selectedBadgeId,
-          isPremium,
-        })
-      : -1;
-
-  const dbresult = buildDbResult(completedEvent, user.name, isPb);
-
-  const addedResult = await ResultDAL.addResult(uid, dbresult);
-  const resultId = addedResult.insertedId.toHexString();
-
-  if (uploadedEventLog?.slot !== undefined) {
-    await saveEventLog(
-      completedEvent,
-      uploadedEventLog.compressed,
-      uploadedEventLog.slot,
-      resultId,
-    );
-  }
-
-  await UserDAL.incrementXp(uid, xpGained.xp);
-  await UserDAL.incrementTestActivity(user, completedEvent.timestamp);
-
-  if (isPb) {
-    void addLog(
-      "user_new_pb",
-      `${`${completedEvent.mode} ${completedEvent.mode2}`} ${
-        completedEvent.wpm
-      } ${completedEvent.acc}% ${completedEvent.rawWpm} ${
-        completedEvent.consistency
-      }% (${resultId})`,
-      uid,
-    );
-  }
-
-  const data: PostResultResponse = {
-    isPb,
-    tagPbs,
-    insertedId: resultId,
-    xp: xpGained.xp,
-    dailyXpBonus: xpGained.dailyBonus ?? false,
-    xpBreakdown: xpGained.breakdown ?? {},
-    streak,
+    eventLogToSave:
+      uploaded?.slot !== undefined
+        ? { compressed: uploaded.compressed, slot: uploaded.slot }
+        : undefined,
   };
-
-  if (dailyLeaderboardRank !== -1) {
-    data.dailyLeaderboardRank = dailyLeaderboardRank;
-  }
-
-  if (weeklyXpLeaderboardRank !== -1) {
-    data.weeklyXpLeaderboardRank = weeklyXpLeaderboardRank;
-  }
-
-  incrementResult(completedEvent, dbresult.isPb);
-
-  return new MonkeyResponse("Result saved", data);
 }
 
 function validateCompletedEvent(
@@ -366,26 +131,7 @@ function validateCompletedEvent(
     throw new MonkeyError(400, "Accuracy too low");
   }
 
-  if (config.results.objectHashCheckEnabled) {
-    const resulthash = completedEvent.hash;
-    const objectToHash = omit(completedEvent, ["hash"]);
-    const serverhash = objectHash(objectToHash);
-    if (serverhash !== resulthash) {
-      void addLog(
-        "incorrect_result_hash",
-        {
-          serverhash,
-          resulthash,
-          result: completedEvent,
-        },
-        user.uid,
-      );
-      const status = MonkeyStatusCodes.RESULT_HASH_INVALID;
-      throw new MonkeyError(status.code, "Incorrect result hash");
-    }
-  } else {
-    Logger.warning("Object hash check is disabled, skipping hash check");
-  }
+  checkObjectHash(completedEvent, user, config);
 
   if (completedEvent.funbox.length !== new Set(completedEvent.funbox).size) {
     throw new MonkeyError(400, "Duplicate funboxes");
@@ -394,6 +140,31 @@ function validateCompletedEvent(
   if (!checkCompatibility(completedEvent.funbox)) {
     throw new MonkeyError(400, "Impossible funbox combination");
   }
+}
+
+function checkObjectHash(
+  completedEvent: CompletedEvent,
+  user: DBUser,
+  config: Configuration,
+): void {
+  if (!config.results.objectHashCheckEnabled) {
+    Logger.warning("Object hash check is disabled, skipping hash check");
+    return;
+  }
+
+  const resulthash = completedEvent.hash;
+  const serverhash = objectHash(omit(completedEvent, ["hash"]));
+  if (serverhash === resulthash) return;
+
+  void addLog(
+    "incorrect_result_hash",
+    { serverhash, resulthash, result: completedEvent },
+    user.uid,
+  );
+  throw new MonkeyError(
+    MonkeyStatusCodes.RESULT_HASH_INVALID.code,
+    "Incorrect result hash",
+  );
 }
 
 async function logSuspiciousOrHighWpm(
@@ -414,25 +185,87 @@ async function logSuspiciousOrHighWpm(
   }
 }
 
+function needsBotCheckForUser(
+  completedEvent: CompletedEvent,
+  user: DBUser,
+): boolean {
+  return (
+    needsBotCheck(completedEvent) &&
+    (user.verified === false || user.verified === undefined) &&
+    user.lbOptOut !== true
+  );
+}
+
+/**
+ * Decompresses the uploaded event log when the backend uses it: for the bot
+ * check, or to be saved. Returns undefined when it doesn't (a log sent anyway
+ * is ignored). Rejects a missing log the bot check needs, or one a saved slot
+ * needs while `required` is on, and a log that can't be read.
+ */
+async function decompressEventLogIfUsed(
+  { completedEvent, compressedEventLog, config }: ResultSubmission,
+  botCheck: boolean,
+): Promise<UploadedEventLog | undefined> {
+  const savedEventLogConfig = config.results.savedEventLog;
+  const slot = getSavedEventLogSlot(
+    completedEvent,
+    canFunboxGetPb(completedEvent),
+    savedEventLogConfig,
+  );
+  if (compressedEventLog === undefined) {
+    if (botCheck) {
+      const status = MonkeyStatusCodes.MISSING_KEY_DATA;
+      throw new MonkeyError(status.code, "Missing key data");
+    }
+    // `required` off lets results from clients that don't send the log yet
+    // through (rollout): they are saved without one
+    if (slot !== undefined && savedEventLogConfig.required) {
+      throw new MonkeyError(
+        MonkeyStatusCodes.MISSING_KEY_DATA.code,
+        "Event log required",
+      );
+    }
+    return undefined;
+  }
+  if (!botCheck && slot === undefined) return undefined;
+
+  const { data: eventLog, error } = await tryCatch(
+    decompressEventLog(compressedEventLog),
+  );
+  if (error) {
+    writeAnticheatLogs(
+      [
+        {
+          event: "result_validation_error_event_log",
+          // capped: a ZodError lists every issue, and the log is stored
+          message: (getErrorMessage(error) ?? "unknown error").slice(0, 500),
+        },
+      ],
+      completedEvent.uid,
+    );
+    throw new MonkeyError(
+      MonkeyStatusCodes.RESULT_DATA_INVALID.code,
+      "Event log invalid",
+    );
+  }
+  return { compressed: compressedEventLog, eventLog, slot };
+}
+
 /**
  * Validation: does the data add up? Rejects (463) a result whose fields don't
  * agree with each other, with human limits or with the event log. No autoban.
  */
 function anticheatValidateResult(
-  req: MonkeyRequest<undefined, AddResultRequest>,
-  completedEvent: CompletedEvent,
-  user: DBUser,
-  uploadedEventLog: UploadedEventLog | undefined,
+  { completedEvent, user, clientVersion, userAgent }: ResultSubmission,
+  eventLog: EventLog | undefined,
 ): void {
   if (!anticheatImplemented()) {
     warnNoAnticheat();
     return;
   }
   const anticheatContext = {
-    clientVersion: getClientVersion(req),
-    uaStringifiedObject: JSON.stringify(
-      new UAParser(req.raw.headers["user-agent"]).getResult(),
-    ),
+    clientVersion,
+    uaStringifiedObject: JSON.stringify(new UAParser(userAgent).getResult()),
     lbOptOut: user.lbOptOut === true,
   };
   if (isDevEnvironment()) {
@@ -440,7 +273,7 @@ function anticheatValidateResult(
   }
   const verdict = validateResult(completedEvent, {
     ...anticheatContext,
-    eventLog: uploadedEventLog?.eventLog,
+    eventLog,
   });
   writeAnticheatLogs(verdict.logs, user.uid);
   if (!verdict.pass) {
@@ -449,13 +282,6 @@ function anticheatValidateResult(
   } else if (isDevEnvironment()) {
     Logger.success("Result data validated");
   }
-}
-
-function getClientVersion(
-  req: MonkeyRequest<undefined, AddResultRequest>,
-): string {
-  return ((req.raw.headers["x-client-version"] as string) ||
-    req.raw.headers["client-version"]) as string;
 }
 
 /** Throws outside dev; in dev, warns that results go unvalidated. */
@@ -471,24 +297,13 @@ function warnNoAnticheat(): void {
 /**
  * Sets the result timestamp to server time and rejects results that finished
  * sooner than possible after the previous one (or after account creation).
+ * The client's timestamp is not used: its clock can be wrong or changed.
  */
 function checkResultSpacing(
   completedEvent: CompletedEvent,
   user: DBUser,
   lastResultTimestamp: number | null,
 ): void {
-  //dont use - result timestamp is unreliable, can be changed by system time and stuff
-  // if (result.timestamp > Math.round(Date.now() / 1000) * 1000 + 10) {
-  //   log(
-  //     "time_traveler",
-  //     {
-  //       resultTimestamp: result.timestamp,
-  //       serverTimestamp: Math.round(Date.now() / 1000) * 1000 + 10,
-  //     },
-  //     uid
-  //   );
-  //   return res.status(400).json({ message: "Time traveler detected" });
-
   // Abandoned-test time (incompleteTestSeconds/incompleteTests) is client
   // supplied. When a previous result exists it is bounded to real elapsed time
   // by the result-spacing check below. When it does not (new account, or all
@@ -499,8 +314,9 @@ function checkResultSpacing(
     completedEvent.incompleteTests = [];
   }
 
-  //convert result test duration to miliseconds
-  completedEvent.timestamp = Math.floor(Date.now() / 1000) * 1000;
+  // whole seconds, in milliseconds
+  const now = Math.floor(Date.now() / 1000) * 1000;
+  completedEvent.timestamp = now;
 
   // Without a previous result, bound the test by account age instead. The
   // grace covers a test finished signed out and saved right after signing up.
@@ -513,34 +329,22 @@ function checkResultSpacing(
   const incompleteTestsMilis = completedEvent.incompleteTestSeconds * 1000;
   const earliestPossible =
     spacingBase + testDurationMilis + incompleteTestsMilis;
-  const nowNoMilis = Math.floor(Date.now() / 1000) * 1000;
-  if (isSafeNumber(spacingBase) && nowNoMilis < earliestPossible - 1000) {
+  if (isSafeNumber(spacingBase) && now < earliestPossible - 1000) {
     void addLog(
       "invalid_result_spacing",
       {
         lastTimestamp: lastResultTimestamp,
         addedAt: user.addedAt,
         earliestPossible,
-        now: nowNoMilis,
+        now,
         testDuration: testDurationMilis,
-        difference: nowNoMilis - earliestPossible,
+        difference: now - earliestPossible,
       },
       user.uid,
     );
     const status = MonkeyStatusCodes.RESULT_SPACING_INVALID;
     throw new MonkeyError(status.code, "Invalid result spacing");
   }
-}
-
-function needsBotCheckForUser(
-  completedEvent: CompletedEvent,
-  user: DBUser,
-): boolean {
-  return (
-    needsBotCheck(completedEvent) &&
-    (user.verified === false || user.verified === undefined) &&
-    user.lbOptOut !== true
-  );
 }
 
 /**
@@ -552,12 +356,8 @@ async function anticheatDetectBot(
   completedEvent: CompletedEvent,
   user: DBUser,
   config: Configuration,
-  uploadedEventLog: UploadedEventLog | undefined,
+  eventLog: EventLog,
 ): Promise<void> {
-  if (!needsBotCheckForUser(completedEvent, user)) return;
-  // decompressEventLogIfUsed already rejected a missing log
-  if (uploadedEventLog === undefined) return;
-  const { eventLog } = uploadedEventLog;
   const keySpacing = getKeypressSpacing(eventLog);
   const keyDuration = getKeypressDurations(eventLog);
   if (keySpacing.length === 0 || keyDuration.length === 0) {
@@ -607,96 +407,7 @@ async function recordAutoBan(
   user.banned = true;
 }
 
-type UploadedEventLog = {
-  compressed: CompressedEventLog;
-  eventLog: EventLog;
-  /** set when the log may become the saved event log */
-  slot: SavedEventLogSlot | undefined;
-};
-
-/**
- * Decompresses the uploaded event log when the backend uses it: for the bot
- * check, or to be saved. Returns undefined when it doesn't (a log sent anyway
- * is ignored). Rejects a missing log the bot check needs, or one a saved slot
- * needs while `required` is on, and a log that can't be read.
- */
-async function decompressEventLogIfUsed(
-  req: MonkeyRequest<undefined, AddResultRequest>,
-  completedEvent: CompletedEvent,
-  user: DBUser,
-): Promise<UploadedEventLog | undefined> {
-  const { eventLog: compressed } = req.body;
-  const savedEventLogConfig = req.ctx.configuration.results.savedEventLog;
-  const slot = getSavedEventLogSlot(
-    completedEvent,
-    canFunboxGetPb(completedEvent),
-    savedEventLogConfig,
-  );
-  const botCheck = needsBotCheckForUser(completedEvent, user);
-  if (compressed === undefined) {
-    if (botCheck) {
-      const status = MonkeyStatusCodes.MISSING_KEY_DATA;
-      throw new MonkeyError(status.code, "Missing key data");
-    }
-    // `required` off lets results from clients that don't send the log yet
-    // through (rollout): they are saved without one
-    if (slot !== undefined && savedEventLogConfig.required) {
-      throw new MonkeyError(
-        MonkeyStatusCodes.MISSING_KEY_DATA.code,
-        "Event log required",
-      );
-    }
-    return undefined;
-  }
-  if (!botCheck && slot === undefined) return undefined;
-
-  const { data: eventLog, error } = await tryCatch(
-    decompressEventLog(compressed),
-  );
-  if (error) {
-    writeAnticheatLogs(
-      [
-        {
-          event: "result_validation_error_event_log",
-          // capped: a ZodError lists every issue, and the log is stored
-          message: (getErrorMessage(error) ?? "unknown error").slice(0, 500),
-        },
-      ],
-      completedEvent.uid,
-    );
-    throw new MonkeyError(
-      MonkeyStatusCodes.RESULT_DATA_INVALID.code,
-      "Event log invalid",
-    );
-  }
-  return { compressed, eventLog, slot };
-}
-
-async function saveEventLog(
-  completedEvent: CompletedEvent,
-  eventLog: CompressedEventLog,
-  slot: SavedEventLogSlot,
-  resultId: string,
-): Promise<void> {
-  // validation already ran: a db error is the only way a qualifying result
-  // ends up without a saved log, and it must not fail the save
-  const { error } = await tryCatch(
-    EventLogsDal.saveIfFaster({
-      uid: completedEvent.uid,
-      slot,
-      wpm: completedEvent.wpm,
-      resultId,
-      // stored as bytes (marker then gzip): base64 is a third bigger
-      eventLog: Buffer.from(eventLog, "base64"),
-    }),
-  );
-  if (error) {
-    Logger.error(
-      `Failed to save event log for result ${resultId}: ${getErrorMessage(error) ?? "unknown error"}`,
-    );
-  }
-}
-
+/** Rejects a hash among the user's last ones, then records this one. */
 async function checkDuplicateResult(
   completedEvent: CompletedEvent,
   user: DBUser,
@@ -726,373 +437,9 @@ async function checkDuplicateResult(
   await UserDAL.updateLastHashes(user.uid, lastHashes);
 }
 
-function updateBananasAndDiscordRole(
-  completedEvent: CompletedEvent,
-  user: DBUser,
-  isPb: boolean,
-): void {
-  if (completedEvent.mode !== "time" || completedEvent.mode2 !== "60") return;
-  void UserDAL.incrementBananas(user.uid, completedEvent.wpm);
-  if (
-    isPb &&
-    user.discordId !== undefined &&
-    user.discordId !== "" &&
-    user.lbOptOut !== true
-  ) {
-    void GeorgeQueue.updateDiscordRole(user.discordId, completedEvent.wpm);
-  }
-}
-
-/** Awards the discord role for auto-role challenges; otherwise drops the challenge from the result. */
-function handleChallenge(completedEvent: CompletedEvent, user: DBUser): void {
-  if (
-    completedEvent.challenge !== null &&
-    completedEvent.challenge !== undefined &&
-    autoRoleChallengeNames.has(completedEvent.challenge) &&
-    user.discordId !== undefined &&
-    user.discordId !== ""
-  ) {
-    void GeorgeQueue.awardChallenge(user.discordId, completedEvent.challenge);
-  } else {
-    delete completedEvent.challenge;
-  }
-}
-
-/** Updates user and public typing stats; returns seconds typed (incl. incomplete tests, minus afk). */
-function updateTypingStats(
-  uid: string,
-  completedEvent: CompletedEvent,
-): number {
-  const afk = completedEvent.afkDuration ?? 0;
-  const totalDurationTypedSeconds =
-    completedEvent.testDuration + completedEvent.incompleteTestSeconds - afk;
-  void UserDAL.updateTypingStats(
-    uid,
-    completedEvent.restartCount,
-    totalDurationTypedSeconds,
-  );
-  void PublicDAL.updateStats(
-    completedEvent.restartCount,
-    totalDurationTypedSeconds,
-  );
-  return totalDurationTypedSeconds;
-}
-
-async function isUserEligibleForLeaderboard(user: DBUser): Promise<boolean> {
-  const minTimeTyping = (await getCachedConfiguration(true)).leaderboards
-    .minTimeTyping;
-
-  return (
-    user.banned !== true &&
-    user.lbOptOut !== true &&
-    (isDevEnvironment() || (user.timeTyping ?? 0) > minTimeTyping)
-  );
-}
-
-/** Returns the daily leaderboard rank, or -1 if there is no leaderboard for this mode. */
-async function addToDailyLeaderboard(
-  completedEvent: CompletedEvent,
-  user: DBUser,
-  dailyLeaderboardsConfig: Configuration["dailyLeaderboards"],
-  selectedBadgeId: number | undefined,
-  isPremium: true | undefined,
-): Promise<number> {
-  const dailyLeaderboard = getDailyLeaderboard(
-    completedEvent.language,
-    completedEvent.mode,
-    completedEvent.mode2,
-    dailyLeaderboardsConfig,
-  );
-  if (!dailyLeaderboard) return -1;
-
-  incrementDailyLeaderboard(
-    completedEvent.mode,
-    completedEvent.mode2,
-    completedEvent.language,
-  );
-  const rank = await dailyLeaderboard.addResult(
-    {
-      name: user.name,
-      wpm: completedEvent.wpm,
-      raw: completedEvent.rawWpm,
-      acc: completedEvent.acc,
-      consistency: completedEvent.consistency,
-      timestamp: completedEvent.timestamp,
-      uid: user.uid,
-      discordAvatar: user.discordAvatar,
-      discordId: user.discordId,
-      badgeId: selectedBadgeId,
-      isPremium,
-    },
-    dailyLeaderboardsConfig,
-  );
-  if (rank >= 1 && rank <= 10 && completedEvent.testDuration <= 120) {
-    const now = Date.now();
-    const reset = getCurrentDayTimestamp();
-    const limit = 6 * 60 * 60 * 1000;
-    if (now - reset >= limit) {
-      await addLog("daily_leaderboard_top_10_result", completedEvent, user.uid);
-    }
-  }
-  return rank;
-}
-
-async function awardStreakBadgeIfEarned(
-  user: DBUser,
-  streak: number,
-  config: Configuration,
-): Promise<void> {
-  const badgeWaitingInInbox = (
-    user.inbox?.flatMap((i) =>
-      (i.rewards ?? []).map((r) => (r.type === "badge" ? r.item.id : null)),
-    ) ?? []
-  ).includes(14);
-
-  const shouldGetBadge =
-    streak >= 365 &&
-    user.inventory?.badges?.find((b) => b.id === 14) === undefined &&
-    !badgeWaitingInInbox;
-
-  if (!shouldGetBadge) return;
-  const mail = buildMonkeyMail({
-    subject: "Badge",
-    body: "Congratulations for reaching a 365 day streak! You have been awarded a special badge. Now, go touch some grass.",
-    rewards: [
-      {
-        type: "badge",
-        item: {
-          id: 14,
-        },
-      },
-    ],
-  });
-  await UserDAL.addToInbox(user.uid, [mail], config.users.inbox);
-}
-
-function assertValidXp(
-  xpGained: XpResult,
-  completedEvent: CompletedEvent,
-  uid: string,
-): void {
-  if (isNaN(xpGained.xp)) {
-    throw new MonkeyError(
-      500,
-      "Calculated XP is NaN",
-      JSON.stringify({
-        xpGained,
-        result: completedEvent,
-      }),
-      uid,
-    );
-  }
-
-  if (xpGained.xp < 0) {
-    throw new MonkeyError(
-      500,
-      "Calculated XP is negative",
-      JSON.stringify({
-        xpGained,
-        result: completedEvent,
-      }),
-      uid,
-    );
-  }
-}
-
-/** Returns the weekly xp leaderboard rank, or -1 if the leaderboard is disabled. */
-async function addToWeeklyXpLeaderboard(
-  user: DBUser,
-  weeklyXpLeaderboardConfig: Configuration["leaderboards"]["weeklyXp"],
-  options: {
-    xpGained: number;
-    timeTypedSeconds: number;
-    selectedBadgeId: number | undefined;
-    isPremium: true | undefined;
-  },
-): Promise<number> {
-  const weeklyXpLeaderboard = WeeklyXpLeaderboard.get(
-    weeklyXpLeaderboardConfig,
-  );
-  if (!weeklyXpLeaderboard) return -1;
-  return weeklyXpLeaderboard.addResult(weeklyXpLeaderboardConfig, {
-    entry: {
-      uid: user.uid,
-      name: user.name,
-      discordAvatar: user.discordAvatar,
-      discordId: user.discordId,
-      badgeId: options.selectedBadgeId,
-      lastActivityTimestamp: Date.now(),
-      isPremium: options.isPremium,
-      timeTypedSeconds: options.timeTypedSeconds,
-    },
-    xpGained: options.xpGained,
-  });
-}
-
-type XpResult = {
-  xp: number;
-  dailyBonus?: boolean;
-  breakdown?: XpBreakdown;
-};
-
 function writeAnticheatLogs(logs: AnticheatLog[], uid: string): void {
   for (const log of logs) {
     const write = log.important === true ? addImportantLog : addLog;
     void write(log.event, log.message, uid);
   }
-}
-
-async function calculateXp(
-  result: CompletedEvent,
-  xpConfiguration: Configuration["users"]["xp"],
-  lastResultTimestamp: number | null,
-  currentTotalXp: number,
-  streak: number,
-): Promise<XpResult> {
-  const {
-    mode,
-    acc,
-    testDuration,
-    incompleteTestSeconds,
-    incompleteTests,
-    afkDuration,
-    charStats,
-    punctuation,
-    numbers,
-    funbox: resultFunboxes,
-  } = result;
-
-  const {
-    enabled,
-    gainMultiplier,
-    maxDailyBonus,
-    minDailyBonus,
-    funboxBonus: funboxBonusConfiguration,
-  } = xpConfiguration;
-
-  if (mode === "zen" || !enabled) {
-    return {
-      xp: 0,
-    };
-  }
-
-  const breakdown: XpBreakdown = {};
-
-  const baseXp = Math.round((testDuration - afkDuration) * 2);
-  breakdown.base = baseXp;
-
-  let modifier = 1;
-
-  const correctedEverything = charStats
-    .slice(1)
-    .every((charStat: number) => charStat === 0);
-
-  if (acc === 100) {
-    modifier += 0.5;
-    breakdown.fullAccuracy = Math.round(baseXp * 0.5);
-  } else if (correctedEverything) {
-    // corrected everything bonus
-    modifier += 0.25;
-    breakdown.corrected = Math.round(baseXp * 0.25);
-  }
-
-  if (mode === "quote") {
-    // real sentences bonus
-    modifier += 0.5;
-    breakdown.quote = Math.round(baseXp * 0.5);
-  } else {
-    // punctuation bonus
-    if (punctuation) {
-      modifier += 0.4;
-      breakdown.punctuation = Math.round(baseXp * 0.4);
-    }
-    if (numbers) {
-      modifier += 0.1;
-      breakdown.numbers = Math.round(baseXp * 0.1);
-    }
-  }
-
-  if (funboxBonusConfiguration > 0 && resultFunboxes.length !== 0) {
-    const funboxModifier = resultFunboxes.reduce((sum, funboxName) => {
-      const funbox = getFunbox(funboxName);
-      const difficultyLevel = funbox?.difficultyLevel ?? 0;
-      return sum + Math.max(difficultyLevel * funboxBonusConfiguration, 0);
-    }, 0);
-
-    if (funboxModifier > 0) {
-      modifier += funboxModifier;
-      breakdown.funbox = Math.round(baseXp * funboxModifier);
-    }
-  }
-
-  if (xpConfiguration.streak.enabled) {
-    const streakModifier = parseFloat(
-      mapRange(
-        streak,
-        0,
-        xpConfiguration.streak.maxStreakDays,
-        0,
-        xpConfiguration.streak.maxStreakMultiplier,
-        true,
-      ).toFixed(1),
-    );
-
-    if (streakModifier > 0) {
-      modifier += streakModifier;
-      breakdown.streak = Math.round(baseXp * streakModifier);
-    }
-  }
-
-  let incompleteXp = 0;
-  if (incompleteTests !== undefined && incompleteTests.length > 0) {
-    incompleteTests.forEach((it: { acc: number; seconds: number }) => {
-      let mod = (it.acc - 50) / 50;
-      if (mod < 0) mod = 0;
-      incompleteXp += Math.round(it.seconds * mod);
-    });
-    breakdown.incomplete = incompleteXp;
-  } else if (incompleteTestSeconds && incompleteTestSeconds > 0) {
-    incompleteXp = Math.round(incompleteTestSeconds);
-    breakdown.incomplete = incompleteXp;
-  }
-
-  const accuracyModifier = (acc - 50) / 50;
-
-  let dailyBonus = 0;
-  if (isSafeNumber(lastResultTimestamp)) {
-    const lastResultDay = getStartOfDayTimestamp(lastResultTimestamp);
-    const today = getCurrentDayTimestamp();
-    if (lastResultDay !== today) {
-      const proportionalXp = Math.round(currentTotalXp * 0.05);
-      dailyBonus = Math.max(
-        Math.min(maxDailyBonus, proportionalXp),
-        minDailyBonus,
-      );
-      breakdown.daily = dailyBonus;
-    }
-  }
-
-  const xpWithModifiers = Math.round(baseXp * modifier);
-
-  const xpAfterAccuracy = Math.round(xpWithModifiers * accuracyModifier);
-  breakdown.accPenalty = xpWithModifiers - xpAfterAccuracy;
-
-  const totalXp =
-    Math.round((xpAfterAccuracy + incompleteXp) * gainMultiplier) + dailyBonus;
-
-  if (gainMultiplier !== 1) {
-    // breakdown.push([
-    //   "configMultiplier",
-    //   Math.round((xpAfterAccuracy + incompleteXp) * (gainMultiplier - 1)),
-    // ]);
-    breakdown.configMultiplier = gainMultiplier;
-  }
-
-  const isAwardingDailyBonus = dailyBonus > 0;
-
-  return {
-    xp: totalXp,
-    dailyBonus: isAwardingDailyBonus,
-    breakdown,
-  };
 }
