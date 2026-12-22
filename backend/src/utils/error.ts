@@ -1,5 +1,6 @@
 import { v4 as uuidv4 } from "uuid";
 import { isDevEnvironment } from "./misc";
+import Logger from "./logger";
 import { MonkeyServerErrorType } from "@monkeytype/contracts/util/api";
 import { FirebaseError } from "firebase-admin";
 
@@ -45,6 +46,18 @@ export function getErrorMessage(error: unknown): string | undefined {
   }
 
   return message;
+}
+
+/**
+ * For a write the caller doesn't wait for. Left unhandled, its failure would
+ * reach winston's exception handler, which exits the server.
+ */
+export function logIfFails(write: Promise<unknown>, action: string): void {
+  write.catch((error: unknown) => {
+    Logger.error(
+      `Failed to ${action}: ${getErrorMessage(error) ?? "unknown error"}`,
+    );
+  });
 }
 
 class MonkeyError extends Error implements MonkeyServerErrorType {
