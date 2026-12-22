@@ -1,4 +1,5 @@
 import { CronJob } from "cron";
+import { logIfFails } from "../utils/error";
 import * as db from "../init/db";
 import * as Prometheus from "../utils/prometheus";
 
@@ -24,4 +25,6 @@ async function set(collection: string): Promise<void> {
   Prometheus.setCollectionSize(collection, size);
 }
 
-export default new CronJob(CRON_SCHEDULE, main);
+export default new CronJob(CRON_SCHEDULE, () =>
+  logIfFails(main(), "log collection sizes"),
+);
