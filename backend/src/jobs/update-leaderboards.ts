@@ -1,4 +1,5 @@
 import { CronJob } from "cron";
+import { logIfFails } from "../utils/error";
 import GeorgeQueue from "../queues/george-queue";
 import * as LeaderboardsDAL from "../dal/leaderboards";
 import { getCachedConfiguration } from "../init/configuration";
@@ -66,4 +67,6 @@ async function updateLeaderboards(): Promise<void> {
   await updateLeaderboardAndNotifyChanges("15");
 }
 
-export default new CronJob(CRON_SCHEDULE, updateLeaderboards);
+export default new CronJob(CRON_SCHEDULE, () =>
+  logIfFails(updateLeaderboards(), "update leaderboards"),
+);
