@@ -1,4 +1,5 @@
 import { CronJob } from "cron";
+import { logIfFails } from "../utils/error";
 import Queues from "../queues/index";
 import { setQueueLength } from "../utils/prometheus";
 
@@ -28,4 +29,6 @@ async function main(): Promise<void> {
   );
 }
 
-export default new CronJob(CRON_SCHEDULE, main);
+export default new CronJob(CRON_SCHEDULE, () =>
+  logIfFails(main(), "log queue sizes"),
+);
