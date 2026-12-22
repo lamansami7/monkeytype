@@ -1,4 +1,5 @@
 import { CronJob } from "cron";
+import { logIfFails } from "../utils/error";
 import * as db from "../init/db";
 import { getCachedConfiguration } from "../init/configuration";
 import { addLog } from "../dal/logs";
@@ -25,4 +26,6 @@ async function deleteOldLogs(): Promise<void> {
   );
 }
 
-export default new CronJob(CRON_SCHEDULE, deleteOldLogs);
+export default new CronJob(CRON_SCHEDULE, () =>
+  logIfFails(deleteOldLogs(), "delete old logs"),
+);
